@@ -196,45 +196,69 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             var ok = 0
             for (item in items) {
-                var tmpFile: java.io.File? = null
-                try {
-                    _importProgress.value = ImportProgress(
-                        fileName = item.fileName,
-                        dictTitle = item.title,
-                        termsImported = 0,
-                        kanjiImported = 0,
-                        downloadFraction = 0f,
-                        statusText = "Подключение..."
-                    )
-                    val downloadedFile = withContext(Dispatchers.IO) {
-                        DictCatalog.downloadToCache(getApplication(), item) { dl, tot ->
-                            val dlMb = String.format(java.util.Locale.US, "%.1f", dl / 1048576.0)
-                            val totText = if (tot > 0) {
-                                " / ${String.format(java.util.Locale.US, "%.1f", tot / 1048576.0)} МБ"
-                            } else " МБ"
-                            val frac = if (tot > 0) (dl.toFloat() / tot.toFloat()).coerceIn(0f, 1f) else null
+                var installedTitle: String? = null
+                var lastErr: Exception? = null
+                for ((idx, url) in item.urls.withIndex()) {
+                    var tmpFile: java.io.File? = null
+                    val sourceLabel = if (idx == 0) "Скачивание" else "Резервное зеркало"
+                    try {
+                        _importProgress.value = ImportProgress(
+                            fileName = item.fileName,
+                            dictTitle = item.title,
+                            termsImported = 0,
+                            kanjiImported = 0,
+                            downloadFraction = 0f,
+                            statusText = "$sourceLabel: подключение..."
+                        )
+                        val downloadedFile = withContext(Dispatchers.IO) {
+                            DictCatalog.downloadUrlToCache(
+                                getApplication(),
+                                url,
+                                "${item.id}_$idx"
+                            ) { dl, tot ->
+                                val dlMb = String.format(java.util.Locale.US, "%.1f", dl / 1048576.0)
+                                val totText = if (tot > 0) {
+                                    " / ${String.format(java.util.Locale.US, "%.1f", tot / 1048576.0)} МБ"
+                                } else " МБ"
+                                val frac = if (tot > 0) (dl.toFloat() / tot.toFloat()).coerceIn(0f, 1f) else null
+                                _importProgress.value = ImportProgress(
+                                    fileName = item.fileName,
+                                    dictTitle = item.title,
+                                    termsImported = 0,
+                                    kanjiImported = 0,
+                                    downloadFraction = frac,
+                                    statusText = "$sourceLabel: $dlMb$totText"
+                                )
+                            }
+                        }
+                        tmpFile = downloadedFile
+                        installedTitle = withContext(Dispatchers.IO) {
+                            importer.importZip(DictCatalog.fileToUri(downloadedFile)) { prog ->
+                                _importProgress.value = prog
+                            }
+                        }
+                        break
+                    } catch (e: Exception) {
+                        lastErr = e
+                        if (idx + 1 < item.urls.size) {
                             _importProgress.value = ImportProgress(
                                 fileName = item.fileName,
                                 dictTitle = item.title,
                                 termsImported = 0,
                                 kanjiImported = 0,
-                                downloadFraction = frac,
-                                statusText = "Скачивание: $dlMb$totText"
+                                downloadFraction = null,
+                                statusText = "Основной источник не сработал (${e.message}), пробую зеркало..."
                             )
                         }
+                    } finally {
+                        tmpFile?.delete()
                     }
-                    tmpFile = downloadedFile
-                    val title = withContext(Dispatchers.IO) {
-                        importer.importZip(DictCatalog.fileToUri(downloadedFile)) { prog ->
-                            _importProgress.value = prog
-                        }
-                    }
+                }
+                if (installedTitle != null) {
                     ok++
-                    _statusMessage.value = "Установлен словарь: $title"
-                } catch (e: Exception) {
-                    _statusMessage.value = "Ошибка (${item.title}): ${e.message}"
-                } finally {
-                    tmpFile?.delete()
+                    _statusMessage.value = "Установлен словарь: $installedTitle"
+                } else {
+                    _statusMessage.value = "Ошибка (${item.title}): ${lastErr?.message}"
                 }
             }
             _importProgress.value = null

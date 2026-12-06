@@ -14,21 +14,25 @@ data class DownloadableDict(
     val subtitle: String,
     val sizeLabel: String,
     val fileName: String,
-    val url: String
+    val urls: List<String>
 )
 
 object DictCatalog {
-    private const val BASE = "https://github.com/sniper02z/yomidict-android/releases/download/v1.0.0"
+    private const val DICT_RELEASE_BASE =
+        "https://github.com/sniper02z/yomidict-android/releases/download/dictionaries"
 
     val BUILTIN: List<DownloadableDict> = listOf(
         DownloadableDict(
             id = "warodai",
             title = "WARODAI",
             matchTitle = "WARODAI",
-            subtitle = "Большой японско-русский словарь (97 тыс. статей + фразы, оригинал warodai.txt)",
-            sizeLabel = "19.5 МБ",
-            fileName = "warodai.txt",
-            url = "$BASE/warodai.txt"
+            subtitle = "Большой японско-русский словарь (97 тыс. статей + фразы, с warodai.ru + зеркало)",
+            sizeLabel = "5.5 МБ",
+            fileName = "warodai_txt.zip",
+            urls = listOf(
+                "https://www.warodai.ru/download/warodai_txt.zip",
+                "$DICT_RELEASE_BASE/warodai.txt"
+            )
         ),
         DownloadableDict(
             id = "jmdict_ru",
@@ -37,7 +41,7 @@ object DictCatalog {
             subtitle = "Полный современный словарь + примеры Tatoeba (219 тыс. статей)",
             sizeLabel = "20.4 МБ",
             fileName = "jmdict_ru_full.zip",
-            url = "$BASE/jmdict_ru_full.zip"
+            urls = listOf("$DICT_RELEASE_BASE/jmdict_ru_full.zip")
         ),
         DownloadableDict(
             id = "kanjidic2_ru",
@@ -46,7 +50,7 @@ object DictCatalog {
             subtitle = "Словарь кандзи: чтения, значения, черты, ключи (13 тыс. иероглифов)",
             sizeLabel = "0.3 МБ",
             fileName = "kanjidic2_ru.zip",
-            url = "$BASE/kanjidic2_ru.zip"
+            urls = listOf("$DICT_RELEASE_BASE/kanjidic2_ru.zip")
         ),
         DownloadableDict(
             id = "jmnedict_ru",
@@ -55,26 +59,27 @@ object DictCatalog {
             subtitle = "Имена, фамилии, топонимы, станции и организации (743 тыс. записей)",
             sizeLabel = "22.4 МБ",
             fileName = "jmnedict_ru.zip",
-            url = "$BASE/jmnedict_ru.zip"
+            urls = listOf("$DICT_RELEASE_BASE/jmnedict_ru.zip")
         )
     )
 
-    fun downloadToCache(
+    fun downloadUrlToCache(
         context: Context,
-        item: DownloadableDict,
+        url: String,
+        tempName: String,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
     ): File {
-        val outFile = File(context.cacheDir, "dl_${item.fileName}")
-        var currentUrl = item.url
+        val outFile = File(context.cacheDir, "dl_$tempName")
+        var currentUrl = url
         var conn: HttpURLConnection? = null
         try {
             var redirects = 0
             while (true) {
                 conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = false
-                    connectTimeout = 20000
-                    readTimeout = 60000
-                    setRequestProperty("User-Agent", "YomiDict-Android/1.0")
+                    connectTimeout = 15000
+                    readTimeout = 45000
+                    setRequestProperty("User-Agent", "YomiDict-Android/1.0.1")
                 }
                 val code = conn.responseCode
                 if (code in listOf(301, 302, 303, 307, 308)) {
@@ -87,7 +92,7 @@ object DictCatalog {
                     continue
                 }
                 if (code !in 200..299) {
-                    throw IllegalStateException("HTTP $code при скачивании ${item.fileName}")
+                    throw IllegalStateException("HTTP $code")
                 }
                 break
             }
