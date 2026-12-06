@@ -93,7 +93,7 @@ class LookupEngine(private val db: DictDbHelper) {
                 .thenBy { dictPrio[it.row.dictId] ?: 999 }
                 .thenByDescending { it.row.score }
                 .thenBy { it.reasons.size }
-        )
+        ).take(45)
 
         val kanjiList = JapaneseUtils.extractKanji(effectiveQuery.take(12))
         val kanjiRows = db.findKanji(kanjiList, enabledIds)

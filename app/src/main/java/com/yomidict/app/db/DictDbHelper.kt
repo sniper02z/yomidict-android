@@ -315,86 +315,107 @@ class DictDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
 
     fun findTermsExact(candidates: Collection<String>, enabledDictIds: List<Long>): List<TermRow> {
         if (candidates.isEmpty() || enabledDictIds.isEmpty()) return emptyList()
-        val uniq = candidates.distinct()
+        val uniq = candidates.distinct().take(80)
+        val enabledSet = enabledDictIds.toHashSet()
         val dictMap = getDictionaries().associateBy { it.id }
-        val inCand = uniq.joinToString(",") { "?" }
-        val inDict = enabledDictIds.joinToString(",") { "?" }
-        val sql = """
-            SELECT t.id, t.dict_id, t.expression, t.reading, t.def_tags, t.rules, t.score, t.gloss_json, t.seq, t.term_tags
-            FROM terms t
-            JOIN dictionaries d ON d.id = t.dict_id
-            WHERE t.dict_id IN ($inDict)
-              AND (t.expression IN ($inCand) OR t.reading_hira IN ($inCand))
-            ORDER BY d.priority ASC, t.score DESC, t.id ASC
-            LIMIT 120
-        """.trimIndent()
-        val args = ArrayList<String>(enabledDictIds.size + uniq.size * 2)
-        enabledDictIds.forEach { args.add(it.toString()) }
-        uniq.forEach { args.add(it) }
-        uniq.forEach { args.add(it) }
 
-        val out = mutableListOf<TermRow>()
-        readableDatabase.rawQuery(sql, args.toTypedArray()).use { c ->
-            while (c.moveToNext()) {
-                val dId = c.getLong(1)
-                out.add(
-                    TermRow(
-                        id = c.getLong(0),
-                        dictId = dId,
-                        dictTitle = dictMap[dId]?.title ?: "",
-                        expression = c.getString(2),
-                        reading = c.getString(3),
-                        defTags = c.getString(4),
-                        rules = c.getString(5),
-                        score = c.getInt(6),
-                        glossJson = c.getString(7),
-                        seq = c.getInt(8),
-                        termTags = c.getString(9)
+        // Per-candidate B-tree point lookups with per-candidate LIMIT so SQLite ALWAYS uses
+        // idx_terms_expr / idx_terms_read (~0.05 ms each) and 1-char prefixes never crowd out longer words.
+        val out = ArrayList<TermRow>(64)
+        val seenIds = HashSet<Long>()
+
+        fun queryOne(col: String, value: String, perCandLimit: Int) {
+            val sql = """
+                SELECT id, dict_id, expression, reading, def_tags, rules, score, gloss_json, seq, term_tags
+                FROM terms
+                WHERE $col = ?
+                LIMIT $perCandLimit
+            """.trimIndent()
+            readableDatabase.rawQuery(sql, arrayOf(value)).use { c ->
+                while (c.moveToNext()) {
+                    val rowId = c.getLong(0)
+                    val dId = c.getLong(1)
+                    if (dId !in enabledSet || !seenIds.add(rowId)) continue
+                    out.add(
+                        TermRow(
+                            id = rowId,
+                            dictId = dId,
+                            dictTitle = dictMap[dId]?.title ?: "",
+                            expression = c.getString(2),
+                            reading = c.getString(3),
+                            defTags = c.getString(4),
+                            rules = c.getString(5),
+                            score = c.getInt(6),
+                            glossJson = c.getString(7),
+                            seq = c.getInt(8),
+                            termTags = c.getString(9)
+                        )
                     )
-                )
+                }
             }
         }
+
+        for (cand in uniq) {
+            queryOne("expression", cand, 35)
+            queryOne("reading_hira", cand, 35)
+            if (out.size >= 240) break
+        }
+
+        out.sortWith(
+            compareBy<TermRow> { dictMap[it.dictId]?.priority ?: 999 }
+                .thenByDescending { it.score }
+                .thenBy { it.id }
+        )
         return out
     }
 
     fun findPrefixSuggestions(prefix: String, prefixHira: String, enabledDictIds: List<Long>, limit: Int = 25): List<SuggestionItem> {
         if (prefix.isEmpty() || enabledDictIds.isEmpty()) return emptyList()
-        val inDict = enabledDictIds.joinToString(",") { "?" }
-        val sql = """
-            SELECT t.expression, t.reading, t.plain_text
-            FROM terms t
-            JOIN dictionaries d ON d.id = t.dict_id
-            WHERE t.dict_id IN ($inDict)
-              AND (
-                (t.expression >= ? AND t.expression < ?)
-                OR (t.reading_hira >= ? AND t.reading_hira < ?)
-              )
-            ORDER BY LENGTH(t.expression) ASC, d.priority ASC, t.score DESC
-            LIMIT ?
-        """.trimIndent()
+        val enabledSet = enabledDictIds.toHashSet()
+        val dictPrio = getDictionaries().associate { it.id to it.priority }
         val hiExpr = prefix.dropLast(1) + (prefix.last() + 1)
         val hiRead = prefixHira.dropLast(1) + (prefixHira.last() + 1)
-        val args = ArrayList<String>()
-        enabledDictIds.forEach { args.add(it.toString()) }
-        args.add(prefix)
-        args.add(hiExpr)
-        args.add(prefixHira)
-        args.add(hiRead)
-        args.add((limit * 3).toString())
 
+        val collected = ArrayList<Pair<Int, SuggestionItem>>(64)
         val seen = HashSet<String>()
-        val out = mutableListOf<SuggestionItem>()
-        readableDatabase.rawQuery(sql, args.toTypedArray()).use { c ->
-            while (c.moveToNext() && out.size < limit) {
-                val expr = c.getString(0)
-                val read = c.getString(1)
-                val key = "$expr|$read"
-                if (seen.add(key)) {
-                    out.add(SuggestionItem(expr, read, c.getString(2).take(80)))
+
+        fun scanIndex(col: String, lo: String, hi: String, maxRows: Int) {
+            // ORDER BY $col ASC lets SQLite stream straight from the B-tree index with zero temp sorting!
+            val sql = """
+                SELECT dict_id, expression, reading, plain_text
+                FROM terms
+                WHERE $col >= ? AND $col < ?
+                ORDER BY $col ASC
+                LIMIT ?
+            """.trimIndent()
+            readableDatabase.rawQuery(sql, arrayOf(lo, hi, maxRows.toString())).use { c ->
+                while (c.moveToNext()) {
+                    val dId = c.getLong(0)
+                    if (dId !in enabledSet) continue
+                    val expr = c.getString(1)
+                    val read = c.getString(2)
+                    val key = "$expr|$read"
+                    if (seen.add(key)) {
+                        collected.add((dictPrio[dId] ?: 999) to SuggestionItem(expr, read, c.getString(3).take(80)))
+                    }
                 }
             }
         }
-        return out
+
+        // Exact matches first, then fast index-ordered prefixes
+        scanIndex("expression", prefix, hiExpr, 60)
+        if (collected.size < limit * 2) {
+            scanIndex("reading_hira", prefixHira, hiRead, 60)
+        }
+
+        return collected
+            .sortedWith(
+                compareBy<Pair<Int, SuggestionItem>> { it.second.expression != prefix && it.second.reading != prefixHira }
+                    .thenBy { it.second.expression.length }
+                    .thenBy { it.first }
+            )
+            .map { it.second }
+            .take(limit)
     }
 
     fun findReverseFts(query: String, enabledDictIds: List<Long>, limit: Int = 40): List<SuggestionItem> {
@@ -402,38 +423,39 @@ class DictDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         val cleaned = query.trim().replace(Regex("[\"'*():]"), " ").trim()
         if (cleaned.isEmpty()) return emptyList()
         val ftsQuery = cleaned.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ") { "$it*" }
-        val inDict = enabledDictIds.joinToString(",") { "?" }
+        val enabledSet = enabledDictIds.toHashSet()
+        val dictPrio = getDictionaries().associate { it.id to it.priority }
+
+        // Avoid ORDER BY on FTS4 virtual table so SQLite doesn't materialize 30,000+ matches!
         val sql = """
-            SELECT f.expression, f.reading, f.plain_text
-            FROM terms_fts f
-            JOIN dictionaries d ON d.id = f.dict_id
-            WHERE f.dict_id IN ($inDict)
-              AND f.plain_text MATCH ?
-            ORDER BY d.priority ASC, LENGTH(f.plain_text) ASC
-            LIMIT ?
+            SELECT dict_id, expression, reading, plain_text
+            FROM terms_fts
+            WHERE plain_text MATCH ?
+            LIMIT 250
         """.trimIndent()
-        val args = ArrayList<String>()
-        enabledDictIds.forEach { args.add(it.toString()) }
-        args.add(ftsQuery)
-        args.add((limit * 2).toString())
 
         val seen = HashSet<String>()
-        val out = mutableListOf<SuggestionItem>()
+        val collected = ArrayList<Pair<Int, SuggestionItem>>(64)
         try {
-            readableDatabase.rawQuery(sql, args.toTypedArray()).use { c ->
-                while (c.moveToNext() && out.size < limit) {
-                    val expr = c.getString(0)
-                    val read = c.getString(1)
+            readableDatabase.rawQuery(sql, arrayOf(ftsQuery)).use { c ->
+                while (c.moveToNext()) {
+                    val dId = c.getLong(0)
+                    if (dId !in enabledSet) continue
+                    val expr = c.getString(1)
+                    val read = c.getString(2)
                     val key = "$expr|$read"
                     if (seen.add(key)) {
-                        out.add(SuggestionItem(expr, read, c.getString(2).take(100)))
+                        collected.add((dictPrio[dId] ?: 999) to SuggestionItem(expr, read, c.getString(3).take(100)))
                     }
                 }
             }
         } catch (_: Exception) {
             // Ignore malformed FTS syntax
         }
-        return out
+        return collected
+            .sortedWith(compareBy<Pair<Int, SuggestionItem>> { it.first }.thenBy { it.second.preview.length })
+            .map { it.second }
+            .take(limit)
     }
 
     fun findKanji(chars: List<String>, enabledDictIds: List<Long>): List<KanjiRow> {

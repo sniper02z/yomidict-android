@@ -46,6 +46,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _currentResult = MutableStateFlow<LookupResult?>(null)
     val currentResult: StateFlow<LookupResult?> = _currentResult.asStateFlow()
 
+    private val _renderedHtml = MutableStateFlow<String?>(null)
+    val renderedHtml: StateFlow<String?> = _renderedHtml.asStateFlow()
+
+    private val _isSearching = MutableStateFlow(false)
+    val isSearching: StateFlow<Boolean> = _isSearching.asStateFlow()
+
+    private var lastDarkMode: Boolean = false
+
     private val _kanjiSheetHtml = MutableStateFlow<String?>(null)
     val kanjiSheetHtml: StateFlow<String?> = _kanjiSheetHtml.asStateFlow()
 
@@ -105,6 +113,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun setDarkMode(dark: Boolean) {
+        if (lastDarkMode != dark) {
+            lastDarkMode = dark
+            val cur = _currentResult.value
+            if (cur != null) {
+                viewModelScope.launch {
+                    _renderedHtml.value = withContext(Dispatchers.Default) {
+                        HtmlRenderer.renderLookup(cur, dark)
+                    }
+                }
+            }
+        }
+    }
+
     fun search(query: String, pushToStack: Boolean = true) {
         val q = query.trim()
         if (q.isEmpty()) return
@@ -119,13 +141,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
         lookupJob?.cancel()
         lookupJob = viewModelScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                db.addHistory(q)
-                engine.lookup(q)
+            _isSearching.value = true
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    db.addHistory(q)
+                    engine.lookup(q)
+                }
+                val html = withContext(Dispatchers.Default) {
+                    HtmlRenderer.renderLookup(res, lastDarkMode)
+                }
+                _currentResult.value = res
+                _renderedHtml.value = html
+                _isBookmarked.value = withContext(Dispatchers.IO) { db.isBookmarked(q) }
+                refreshHistoryAndBookmarks()
+            } finally {
+                _isSearching.value = false
             }
-            _currentResult.value = res
-            _isBookmarked.value = withContext(Dispatchers.IO) { db.isBookmarked(q) }
-            refreshHistoryAndBookmarks()
         }
     }
 

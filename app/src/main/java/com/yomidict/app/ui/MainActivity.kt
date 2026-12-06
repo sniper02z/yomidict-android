@@ -119,6 +119,8 @@ fun YomiDictApp(
     val suggestions by vm.suggestions.collectAsState()
     val showSuggestions by vm.showSuggestions.collectAsState()
     val currentResult by vm.currentResult.collectAsState()
+    val renderedHtml by vm.renderedHtml.collectAsState()
+    val isSearching by vm.isSearching.collectAsState()
     val kanjiSheetHtml by vm.kanjiSheetHtml.collectAsState()
     val isBookmarked by vm.isBookmarked.collectAsState()
     val dictionaries by vm.dictionaries.collectAsState()
@@ -135,6 +137,10 @@ fun YomiDictApp(
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) vm.importDictionaries(uris)
+    }
+
+    LaunchedEffect(darkMode) {
+        vm.setDarkMode(darkMode)
     }
 
     LaunchedEffect(initialQuery) {
@@ -247,6 +253,10 @@ fun YomiDictApp(
                             }
                         }
 
+                        if (isSearching) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+
                         // Sentence scanner strip when user pastes a longer Japanese phrase
                         val qTrim = queryText.trim()
                         if (qTrim.length > 4 && !showSuggestions) {
@@ -343,13 +353,13 @@ fun YomiDictApp(
                                 }
                             }
                         } else {
-                            val html = remember(currentResult, darkMode) {
-                                currentResult?.let { HtmlRenderer.renderLookup(it, darkMode) }
-                                    ?: HtmlRenderer.renderLookup(
-                                        com.yomidict.app.search.LookupResult("", emptyList(), emptyList(), emptyMap()),
-                                        darkMode
-                                    )
+                            val emptyHtml = remember(darkMode) {
+                                HtmlRenderer.renderLookup(
+                                    com.yomidict.app.search.LookupResult("", emptyList(), emptyList(), emptyMap()),
+                                    darkMode
+                                )
                             }
+                            val html = renderedHtml ?: emptyHtml
                             DictWebView(
                                 html = html,
                                 modifier = Modifier.fillMaxSize(),
