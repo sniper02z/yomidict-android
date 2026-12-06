@@ -18,5 +18,7 @@
 ## Лицензии словарей
 - **JMdict / JMnedict / KANJIDIC2** — Electronic Dictionary Research and Development Group (EDRDG), `CC BY-SA 4.0`.
 - **Tatoeba** — `CC BY 2.0 FR`.
-- **WARODAI** (`warodai.txt`) — оригинальный немодифицированный файл (warodai.ru), `CC BY-NC-ND 3.0`.
+- **WARODAI** (`warodai.txt`) — оригинальный немодифицированный файл ([warodai.ru](http://warodai.ru/)), `CC BY-NC-ND 3.0`.
+
+> **Примечание про WARODAI:** лицензия `CC BY-NC-ND 3.0` запрещает публикацию модифицированных (производных) версий словаря, поэтому готовый сконвертированный `.zip`-архив WARODAI для Yomitan в релизах не выкладывается. Вместо этого в релизе доступен оригинальный `warodai.txt`, который `YomiDict` импортирует напрямую на устройстве (а для десктопного Yomitan его можно сконвертировать локально скриптом `tools/warodai2yomitan.py`).
 
