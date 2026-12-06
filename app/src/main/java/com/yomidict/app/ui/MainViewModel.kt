@@ -1,0 +1,241 @@
+package com.yomidict.app.ui
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.yomidict.app.db.DictDbHelper
+import com.yomidict.app.db.DictInfo
+import com.yomidict.app.db.SuggestionItem
+import com.yomidict.app.importer.ImportProgress
+import com.yomidict.app.importer.YomitanImporter
+import com.yomidict.app.render.HtmlRenderer
+import com.yomidict.app.search.LookupEngine
+import com.yomidict.app.search.LookupResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class AppTab { SEARCH, DICTIONARIES, HISTORY }
+
+class MainViewModel(app: Application) : AndroidViewModel(app) {
+
+    private val db = DictDbHelper.getInstance(app)
+    private val engine = LookupEngine(db)
+    private val importer = YomitanImporter(app, db)
+
+    private val _tab = MutableStateFlow(AppTab.SEARCH)
+    val tab: StateFlow<AppTab> = _tab.asStateFlow()
+
+    private val _queryText = MutableStateFlow("")
+    val queryText: StateFlow<String> = _queryText.asStateFlow()
+
+    private val _suggestions = MutableStateFlow<List<SuggestionItem>>(emptyList())
+    val suggestions: StateFlow<List<SuggestionItem>> = _suggestions.asStateFlow()
+
+    private val _showSuggestions = MutableStateFlow(false)
+    val showSuggestions: StateFlow<Boolean> = _showSuggestions.asStateFlow()
+
+    private val _currentResult = MutableStateFlow<LookupResult?>(null)
+    val currentResult: StateFlow<LookupResult?> = _currentResult.asStateFlow()
+
+    private val _kanjiSheetHtml = MutableStateFlow<String?>(null)
+    val kanjiSheetHtml: StateFlow<String?> = _kanjiSheetHtml.asStateFlow()
+
+    private val _isBookmarked = MutableStateFlow(false)
+    val isBookmarked: StateFlow<Boolean> = _isBookmarked.asStateFlow()
+
+    private val _dictionaries = MutableStateFlow<List<DictInfo>>(emptyList())
+    val dictionaries: StateFlow<List<DictInfo>> = _dictionaries.asStateFlow()
+
+    private val _history = MutableStateFlow<List<String>>(emptyList())
+    val history: StateFlow<List<String>> = _history.asStateFlow()
+
+    private val _bookmarks = MutableStateFlow<List<String>>(emptyList())
+    val bookmarks: StateFlow<List<String>> = _bookmarks.asStateFlow()
+
+    private val _importProgress = MutableStateFlow<ImportProgress?>(null)
+    val importProgress: StateFlow<ImportProgress?> = _importProgress.asStateFlow()
+
+    private val _statusMessage = MutableStateFlow<String?>(null)
+    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+
+    private val navStack = ArrayDeque<String>()
+    private var suggestJob: Job? = null
+    private var lookupJob: Job? = null
+
+    init {
+        refreshAll()
+    }
+
+    fun selectTab(t: AppTab) {
+        _tab.value = t
+        if (t == AppTab.HISTORY) refreshHistoryAndBookmarks()
+        if (t == AppTab.DICTIONARIES) refreshDictionaries()
+    }
+
+    fun clearStatus() {
+        _statusMessage.value = null
+    }
+
+    fun closeKanjiSheet() {
+        _kanjiSheetHtml.value = null
+    }
+
+    fun onQueryChanged(newText: String) {
+        _queryText.value = newText
+        suggestJob?.cancel()
+        if (newText.isBlank()) {
+            _suggestions.value = emptyList()
+            _showSuggestions.value = false
+            return
+        }
+        suggestJob = viewModelScope.launch {
+            delay(140)
+            val list = withContext(Dispatchers.IO) { engine.suggest(newText) }
+            _suggestions.value = list
+            _showSuggestions.value = list.isNotEmpty()
+        }
+    }
+
+    fun search(query: String, pushToStack: Boolean = true) {
+        val q = query.trim()
+        if (q.isEmpty()) return
+        val prev = _currentResult.value?.query
+        if (pushToStack && !prev.isNullOrEmpty() && prev != q) {
+            navStack.addLast(prev)
+            if (navStack.size > 50) navStack.removeFirst()
+        }
+        _queryText.value = q
+        _showSuggestions.value = false
+        _tab.value = AppTab.SEARCH
+
+        lookupJob?.cancel()
+        lookupJob = viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                db.addHistory(q)
+                engine.lookup(q)
+            }
+            _currentResult.value = res
+            _isBookmarked.value = withContext(Dispatchers.IO) { db.isBookmarked(q) }
+            refreshHistoryAndBookmarks()
+        }
+    }
+
+    fun canNavigateBack(): Boolean = navStack.isNotEmpty()
+
+    fun navigateBack(): Boolean {
+        if (navStack.isEmpty()) return false
+        val prev = navStack.removeLast()
+        search(prev, pushToStack = false)
+        return true
+    }
+
+    fun openKanji(ch: String, darkMode: Boolean) {
+        viewModelScope.launch {
+            val html = withContext(Dispatchers.IO) {
+                val ids = db.getDictionaries().filter { it.enabled }.map { it.id }
+                val rows = db.findKanji(listOf(ch), ids)
+                HtmlRenderer.renderKanjiOnly(rows, ch, darkMode)
+            }
+            _kanjiSheetHtml.value = html
+        }
+    }
+
+    fun toggleBookmark() {
+        val q = _currentResult.value?.query ?: _queryText.value.trim()
+        if (q.isEmpty()) return
+        viewModelScope.launch {
+            val now = withContext(Dispatchers.IO) { db.toggleBookmark(q) }
+            _isBookmarked.value = now
+            refreshHistoryAndBookmarks()
+        }
+    }
+
+    fun clearHistory() {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { db.clearHistory() }
+            refreshHistoryAndBookmarks()
+        }
+    }
+
+    fun importDictionaries(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            var ok = 0
+            for (uri in uris) {
+                try {
+                    val title = withContext(Dispatchers.IO) {
+                        importer.importZip(uri) { prog ->
+                            _importProgress.value = prog
+                        }
+                    }
+                    ok++
+                    _statusMessage.value = "Импортирован словарь: $title"
+                } catch (e: Exception) {
+                    _statusMessage.value = "Ошибка импорта: ${e.message}"
+                }
+            }
+            _importProgress.value = null
+            refreshDictionaries()
+            if (ok > 0 && _currentResult.value != null) {
+                search(_currentResult.value!!.query, pushToStack = false)
+            }
+        }
+    }
+
+    fun toggleDictionary(dict: DictInfo) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { db.setDictionaryEnabled(dict.id, !dict.enabled) }
+            refreshDictionaries()
+        }
+    }
+
+    fun moveDictionary(index: Int, delta: Int) {
+        val list = _dictionaries.value
+        val target = index + delta
+        if (index !in list.indices || target !in list.indices) return
+        val a = list[index]
+        val b = list[target]
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                db.swapDictionaryPriority(a.id, a.priority, b.id, b.priority)
+            }
+            refreshDictionaries()
+        }
+    }
+
+    fun deleteDictionary(dict: DictInfo) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { db.deleteDictionary(dict.id) }
+            refreshDictionaries()
+            _statusMessage.value = "Удалён словарь: ${dict.title}"
+        }
+    }
+
+    private fun refreshAll() {
+        refreshDictionaries()
+        refreshHistoryAndBookmarks()
+    }
+
+    private fun refreshDictionaries() {
+        viewModelScope.launch {
+            _dictionaries.value = withContext(Dispatchers.IO) { db.getDictionaries() }
+        }
+    }
+
+    private fun refreshHistoryAndBookmarks() {
+        viewModelScope.launch {
+            val (h, b) = withContext(Dispatchers.IO) {
+                db.getHistory(100) to db.getBookmarks()
+            }
+            _history.value = h
+            _bookmarks.value = b
+        }
+    }
+}
