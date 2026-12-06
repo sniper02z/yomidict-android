@@ -24,19 +24,34 @@ data class ImportProgress(
 class YomitanImporter(private val context: Context, private val dbHelper: DictDbHelper) {
 
     fun importZip(uri: Uri, onProgress: (ImportProgress) -> Unit): String {
-        // Pass 1: read index.json and optional styles.css
+        // Check magic bytes: PK\x03\x04 => ZIP archive; otherwise try plain warodai.txt
+        val isZip = context.contentResolver.openInputStream(uri)?.use { raw ->
+            val magic = ByteArray(4)
+            val n = raw.read(magic)
+            n >= 2 && magic[0] == 0x50.toByte() && magic[1] == 0x4B.toByte()
+        } ?: throw IllegalStateException("Cannot open file")
+
+        if (!isZip) {
+            return context.contentResolver.openInputStream(uri)?.use { raw ->
+                WarodaiImporter(dbHelper).importStream(raw, onProgress)
+            } ?: throw IllegalStateException("Cannot open file")
+        }
+
+        // Pass 1: read index.json, styles.css, or detect warodai.txt inside zip
         var title = "Imported Dictionary"
         var revision = ""
         var description = ""
         var stylesCss = ""
         var foundIndex = false
+        var warodaiEntryName: String? = null
 
         context.contentResolver.openInputStream(uri)?.use { raw ->
             ZipInputStream(raw.buffered(65536)).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
-                    when (entry.name) {
-                        "index.json" -> {
+                    val lower = entry.name.lowercase()
+                    when {
+                        entry.name == "index.json" -> {
                             val json = zis.readBytes().toString(StandardCharsets.UTF_8)
                             val obj = JsonParser.parseString(json).asJsonObject
                             title = obj.get("title")?.asString ?: title
@@ -44,8 +59,11 @@ class YomitanImporter(private val context: Context, private val dbHelper: DictDb
                             description = obj.get("description")?.asString ?: ""
                             foundIndex = true
                         }
-                        "styles.css" -> {
+                        entry.name == "styles.css" -> {
                             stylesCss = zis.readBytes().toString(StandardCharsets.UTF_8)
+                        }
+                        lower.endsWith(".txt") && (lower.contains("warodai") || warodaiEntryName == null) -> {
+                            warodaiEntryName = entry.name
                         }
                     }
                     entry = zis.nextEntry
@@ -53,8 +71,23 @@ class YomitanImporter(private val context: Context, private val dbHelper: DictDb
             }
         } ?: throw IllegalStateException("Cannot open file")
 
+        if (!foundIndex && warodaiEntryName != null) {
+            return context.contentResolver.openInputStream(uri)?.use { raw ->
+                ZipInputStream(raw.buffered(65536)).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        if (entry.name == warodaiEntryName) {
+                            return@use WarodaiImporter(dbHelper).importStream(zis, onProgress)
+                        }
+                        entry = zis.nextEntry
+                    }
+                    throw IllegalStateException("Не удалось прочитать $warodaiEntryName")
+                }
+            } ?: throw IllegalStateException("Cannot open file")
+        }
+
         if (!foundIndex) {
-            throw IllegalArgumentException("Архив не является словарём Yomitan (нет index.json)")
+            throw IllegalArgumentException("Файл не является словарём Yomitan (нет index.json) или warodai.txt")
         }
 
         val db = dbHelper.writableDatabase

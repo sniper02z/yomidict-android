@@ -174,7 +174,7 @@ fun YomiDictApp(
         floatingActionButton = {
             if (tab == AppTab.DICTIONARIES && importProgress == null) {
                 FloatingActionButton(
-                    onClick = { pickZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) }
+                    onClick = { pickZipLauncher.launch(arrayOf("application/zip", "text/plain", "application/octet-stream", "*/*")) }
                 ) {
                     Icon(Icons.Default.Add, contentDescription = "Добавить словарь")
                 }
@@ -276,17 +276,17 @@ fun YomiDictApp(
                                 )
                                 Spacer(Modifier.height(8.dp))
                                 Text(
-                                    "Импортируйте .zip-словари формата Yomitan (WARODAI, JMdict-RU, JMnedict-RU, KANJIDIC2-RU).",
+                                    "Импортируйте .zip-словари формата Yomitan (JMdict-RU, JMnedict-RU, KANJIDIC2-RU) или оригинальный warodai.txt.",
                                     style = MaterialTheme.typography.bodyMedium
                                 )
                                 Spacer(Modifier.height(16.dp))
                                 Button(onClick = {
                                     vm.selectTab(AppTab.DICTIONARIES)
-                                    pickZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                                    pickZipLauncher.launch(arrayOf("application/zip", "text/plain", "application/octet-stream", "*/*"))
                                 }) {
                                     Icon(Icons.Default.Add, contentDescription = null)
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Импортировать .zip")
+                                    Text("Импортировать словарь")
                                 }
                             }
                         } else if (showSuggestions && suggestions.isNotEmpty()) {
