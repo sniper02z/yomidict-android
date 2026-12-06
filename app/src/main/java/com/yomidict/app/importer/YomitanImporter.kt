@@ -18,7 +18,9 @@ data class ImportProgress(
     val fileName: String,
     val dictTitle: String,
     val termsImported: Int,
-    val kanjiImported: Int
+    val kanjiImported: Int,
+    val downloadFraction: Float? = null,
+    val statusText: String? = null
 )
 
 class YomitanImporter(private val context: Context, private val dbHelper: DictDbHelper) {

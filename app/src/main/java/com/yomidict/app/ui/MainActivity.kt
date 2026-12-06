@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MenuBook
@@ -45,6 +46,7 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
@@ -55,6 +57,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -71,6 +74,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -83,6 +87,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.yomidict.app.db.DictInfo
+import com.yomidict.app.importer.DictCatalog
+import com.yomidict.app.importer.DownloadableDict
 import com.yomidict.app.render.HtmlRenderer
 
 class MainActivity : ComponentActivity() {
@@ -123,6 +129,7 @@ fun YomiDictApp(
 
     val snackbarHostState = remember { SnackbarHostState() }
     val keyboard = LocalSoftwareKeyboardController.current
+    var showDownloadDialog by remember { mutableStateOf(false) }
 
     val pickZipLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
@@ -280,13 +287,19 @@ fun YomiDictApp(
                                     style = MaterialTheme.typography.bodyMedium
                                 )
                                 Spacer(Modifier.height(16.dp))
-                                Button(onClick = {
+                                Button(onClick = { showDownloadDialog = true }) {
+                                    Icon(Icons.Default.CloudDownload, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Скачать готовые словари")
+                                }
+                                Spacer(Modifier.height(10.dp))
+                                OutlinedButton(onClick = {
                                     vm.selectTab(AppTab.DICTIONARIES)
                                     pickZipLauncher.launch(arrayOf("application/zip", "text/plain", "application/octet-stream", "*/*"))
                                 }) {
                                     Icon(Icons.Default.Add, contentDescription = null)
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Импортировать словарь")
+                                    Text("Импортировать с устройства")
                                 }
                             }
                         } else if (showSuggestions && suggestions.isNotEmpty()) {
@@ -351,6 +364,7 @@ fun YomiDictApp(
                     DictionariesScreen(
                         dictionaries = dictionaries,
                         importProgress = importProgress,
+                        onOpenCatalog = { showDownloadDialog = true },
                         onToggle = { vm.toggleDictionary(it) },
                         onMoveUp = { idx -> vm.moveDictionary(idx, -1) },
                         onMoveDown = { idx -> vm.moveDictionary(idx, 1) },
@@ -368,6 +382,18 @@ fun YomiDictApp(
                 }
             }
         }
+    }
+
+    if (showDownloadDialog) {
+        DownloadCatalogDialog(
+            installedTitles = dictionaries.map { it.title }.toSet(),
+            onDismiss = { showDownloadDialog = false },
+            onDownload = { selected ->
+                showDownloadDialog = false
+                vm.selectTab(AppTab.DICTIONARIES)
+                vm.downloadAndImport(selected)
+            }
+        )
     }
 
     if (kanjiSheetHtml != null) {
@@ -392,9 +418,90 @@ fun YomiDictApp(
 }
 
 @Composable
+private fun DownloadCatalogDialog(
+    installedTitles: Set<String>,
+    onDismiss: () -> Unit,
+    onDownload: (List<DownloadableDict>) -> Unit
+) {
+    val checked = remember {
+        mutableStateMapOf<String, Boolean>().apply {
+            for (d in DictCatalog.BUILTIN) {
+                val installed = d.matchTitle in installedTitles
+                put(d.id, !installed && d.id != "jmnedict_ru")
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Скачать словари") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Словари загрузятся напрямую из релиза GitHub и автоматически добавятся в базу:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                for (item in DictCatalog.BUILTIN) {
+                    val installed = item.matchTitle in installedTitles
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { checked[item.id] = !(checked[item.id] ?: false) }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = checked[item.id] ?: false,
+                            onCheckedChange = { checked[item.id] = it }
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(item.title, fontWeight = FontWeight.Bold)
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    item.sizeLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (installed) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        "установлен",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                            Text(
+                                item.subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            val selected = DictCatalog.BUILTIN.filter { checked[it.id] == true }
+            Button(
+                onClick = { onDownload(selected) },
+                enabled = selected.isNotEmpty()
+            ) {
+                Text("Скачать (${selected.size})")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        }
+    )
+}
+
+@Composable
 private fun DictionariesScreen(
     dictionaries: List<DictInfo>,
     importProgress: com.yomidict.app.importer.ImportProgress?,
+    onOpenCatalog: () -> Unit,
     onToggle: (DictInfo) -> Unit,
     onMoveUp: (Int) -> Unit,
     onMoveDown: (Int) -> Unit,
@@ -403,12 +510,26 @@ private fun DictionariesScreen(
     var pendingDelete by remember { mutableStateOf<DictInfo?>(null) }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        Text(
-            "Словари Yomitan",
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(16.dp)
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "Словари",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f)
+            )
+            if (importProgress == null) {
+                OutlinedButton(onClick = onOpenCatalog) {
+                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Скачать")
+                }
+            }
+        }
 
         if (importProgress != null) {
             Card(
@@ -419,22 +540,26 @@ private fun DictionariesScreen(
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Text(
-                        "Импорт: ${importProgress.dictTitle}",
+                        importProgress.dictTitle,
                         fontWeight = FontWeight.Bold
                     )
-                    Text(
-                        "${importProgress.fileName} — терминов: ${importProgress.termsImported}, кандзи: ${importProgress.kanjiImported}",
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    val detail = importProgress.statusText
+                        ?: "${importProgress.fileName} — терминов: ${importProgress.termsImported}, кандзи: ${importProgress.kanjiImported}"
+                    Text(detail, style = MaterialTheme.typography.bodySmall)
                     Spacer(Modifier.height(8.dp))
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    val frac = importProgress.downloadFraction
+                    if (frac != null) {
+                        LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
                 }
             }
         }
 
         if (dictionaries.isEmpty() && importProgress == null) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("Нажмите + чтобы добавить .zip-словарь Yomitan")
+                Text("Нажмите «Скачать» или «+» чтобы добавить словарь")
             }
         } else {
             LazyColumn(

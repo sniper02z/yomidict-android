@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import com.yomidict.app.db.DictDbHelper
 import com.yomidict.app.db.DictInfo
 import com.yomidict.app.db.SuggestionItem
+import com.yomidict.app.importer.DictCatalog
+import com.yomidict.app.importer.DownloadableDict
 import com.yomidict.app.importer.ImportProgress
 import com.yomidict.app.importer.YomitanImporter
 import com.yomidict.app.render.HtmlRenderer
@@ -179,6 +181,60 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     _statusMessage.value = "Импортирован словарь: $title"
                 } catch (e: Exception) {
                     _statusMessage.value = "Ошибка импорта: ${e.message}"
+                }
+            }
+            _importProgress.value = null
+            refreshDictionaries()
+            if (ok > 0 && _currentResult.value != null) {
+                search(_currentResult.value!!.query, pushToStack = false)
+            }
+        }
+    }
+
+    fun downloadAndImport(items: List<DownloadableDict>) {
+        if (items.isEmpty()) return
+        viewModelScope.launch {
+            var ok = 0
+            for (item in items) {
+                var tmpFile: java.io.File? = null
+                try {
+                    _importProgress.value = ImportProgress(
+                        fileName = item.fileName,
+                        dictTitle = item.title,
+                        termsImported = 0,
+                        kanjiImported = 0,
+                        downloadFraction = 0f,
+                        statusText = "Подключение..."
+                    )
+                    val downloadedFile = withContext(Dispatchers.IO) {
+                        DictCatalog.downloadToCache(getApplication(), item) { dl, tot ->
+                            val dlMb = String.format(java.util.Locale.US, "%.1f", dl / 1048576.0)
+                            val totText = if (tot > 0) {
+                                " / ${String.format(java.util.Locale.US, "%.1f", tot / 1048576.0)} МБ"
+                            } else " МБ"
+                            val frac = if (tot > 0) (dl.toFloat() / tot.toFloat()).coerceIn(0f, 1f) else null
+                            _importProgress.value = ImportProgress(
+                                fileName = item.fileName,
+                                dictTitle = item.title,
+                                termsImported = 0,
+                                kanjiImported = 0,
+                                downloadFraction = frac,
+                                statusText = "Скачивание: $dlMb$totText"
+                            )
+                        }
+                    }
+                    tmpFile = downloadedFile
+                    val title = withContext(Dispatchers.IO) {
+                        importer.importZip(DictCatalog.fileToUri(downloadedFile)) { prog ->
+                            _importProgress.value = prog
+                        }
+                    }
+                    ok++
+                    _statusMessage.value = "Установлен словарь: $title"
+                } catch (e: Exception) {
+                    _statusMessage.value = "Ошибка (${item.title}): ${e.message}"
+                } finally {
+                    tmpFile?.delete()
                 }
             }
             _importProgress.value = null
