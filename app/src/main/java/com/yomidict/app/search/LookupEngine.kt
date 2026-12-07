@@ -134,6 +134,15 @@ class LookupEngine(private val db: DictDbHelper) {
         )
     }
 
+    private fun isParticleGloss(row: TermRow): Boolean {
+        val g = row.glossJson
+        return g.contains("\"част.\"") ||
+            g.contains("частиц", ignoreCase = true) ||
+            g.contains("\"союз\"") ||
+            g.contains("послелог", ignoreCase = true) ||
+            row.defTags.contains("prt")
+    }
+
     private fun lookupAtPrefix(
         text: String,
         enabledIds: List<Long>,
@@ -215,12 +224,28 @@ class LookupEngine(private val db: DictDbHelper) {
                 continue
             }
             val rest = sentence.substring(pos, n)
-            val hits = lookupAtPrefix(rest, enabledIds, dictPrio, maxScan = 12, perDictLimit = 6, maxResults = 18)
+            val hits = lookupAtPrefix(rest, enabledIds, dictPrio, maxScan = 12, perDictLimit = 8, maxResults = 24)
             if (hits.isNotEmpty()) {
                 val bestLen = hits.first().matchedSource.length
-                val topMatches = hits.filter { it.matchedSource.length == bestLen }.take(8)
                 val surf = rest.substring(0, bestLen)
                 val isPrt = surf in COMMON_PARTICLES
+                val rawMatches = hits.filter { it.matchedSource.length == bestLen }
+                val topMatches = if (isPrt) {
+                    // For grammatical particles (は, が, を, に, で, の...), prefer exact kana particle
+                    // entries over kanji homophones like 歯/葉/野/荷!
+                    val kanaExact = rawMatches.filter { mt ->
+                        val clean = mt.row.expression.trim('～', '〜', '~', '…', '・', ' ')
+                        clean == surf
+                    }
+                    val pool = kanaExact.ifEmpty { rawMatches }
+                    pool.sortedWith(
+                        compareByDescending<MatchedTerm> { isParticleGloss(it.row) }
+                            .thenBy { dictPrio[it.row.dictId] ?: 999 }
+                            .thenByDescending { it.row.score }
+                    ).take(8)
+                } else {
+                    rawMatches.take(8)
+                }
                 tokens.add(SentenceToken(surf, pos, topMatches, isPrt))
                 pos += bestLen
             } else {

@@ -101,19 +101,36 @@ object HtmlRenderer {
     }
 
     private fun renderSentenceBreakdown(sb: StringBuilder, result: LookupResult, showKanjiSection: Boolean) {
-        // 1. Grammar constructions detected across the sentence (e.g., from Naminori / DOJG)
+        val wordTokens = result.sentenceTokens.filter { !it.isParticle }
+        val particleTokens = LinkedHashMap<String, SentenceToken>().apply {
+            for (t in result.sentenceTokens) {
+                if (t.isParticle && t.surface !in this) put(t.surface, t)
+            }
+        }.values.toList()
+
+        // 1. Content words in sentence order
+        if (wordTokens.isNotEmpty()) {
+            sb.append("""<div class="section-title">Слова предложения (${wordTokens.size})</div>""")
+            for (tok in wordTokens) {
+                renderTokenCard(sb, tok, result.dictPriorities)
+            }
+        }
+
+        // 2. Grammar constructions detected across the sentence (e.g., from Naminori / DOJG)
         if (result.grammarMatches.isNotEmpty()) {
             sb.append("""<div class="section-title">Грамматика и конструкции (${result.grammarMatches.size})</div>""")
             renderGrammarCards(sb, result.grammarMatches, result.dictPriorities)
         }
 
-        // 2. Every word and particle in sentence order
-        sb.append("""<div class="section-title">Слова и частицы предложения (${result.sentenceTokens.size})</div>""")
-        for (tok in result.sentenceTokens) {
-            renderTokenCard(sb, tok, result.dictPriorities)
+        // 3. Dedicated category for grammatical particles (は, が, を, に, で, の, ので...)
+        if (particleTokens.isNotEmpty()) {
+            sb.append("""<div class="section-title">Грамматические частицы (${particleTokens.size})</div>""")
+            for (tok in particleTokens) {
+                renderTokenCard(sb, tok, result.dictPriorities)
+            }
         }
 
-        // 3. Kanji in sentence
+        // 4. Kanji in sentence
         if (showKanjiSection && result.kanjiRows.isNotEmpty()) {
             sb.append("""<div class="section-title">Кандзи (${result.kanjiRows.size})</div>""")
             for (kr in result.kanjiRows) {
