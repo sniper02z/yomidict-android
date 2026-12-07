@@ -236,7 +236,21 @@ object Deinflector {
         Rule("ければ", "い", R_NONE, R_ADJ_I, "условн."),
         Rule("さ", "い", R_NONE, R_ADJ_I, "сущ."),
         Rule("そう", "い", R_NONE, R_ADJ_I, "кажется"),
-        Rule("すぎる", "い", R_V1, R_ADJ_I, "слишком")
+        Rule("すぎる", "い", R_V1, R_ADJ_I, "слишком"),
+
+        // Copula (です / だ) so でした / だった / ではない never split into で + し + た
+        Rule("でした", "です", R_NONE, R_NONE, "прош. вежл."),
+        Rule("でしょう", "です", R_NONE, R_NONE, "вероятно вежл."),
+        Rule("ではありません", "です", R_NONE, R_NONE, "отриц. вежл."),
+        Rule("じゃありません", "です", R_NONE, R_NONE, "отриц. вежл."),
+        Rule("ではありませんでした", "です", R_NONE, R_NONE, "прош. отриц. вежл."),
+        Rule("じゃありませんでした", "です", R_NONE, R_NONE, "прош. отриц. вежл."),
+        Rule("だった", "だ", R_NONE, R_NONE, "прош."),
+        Rule("だろう", "だ", R_NONE, R_NONE, "вероятно"),
+        Rule("じゃない", "だ", R_ADJ_I, R_NONE, "отриц. разг."),
+        Rule("ではない", "だ", R_ADJ_I, R_NONE, "отриц."),
+        Rule("じゃなかった", "だ", R_NONE, R_NONE, "прош. отриц. разг."),
+        Rule("ではなかった", "だ", R_NONE, R_NONE, "прош. отриц.")
     )
 
     fun deinflect(source: String): List<Candidate> {
@@ -252,9 +266,14 @@ object Deinflector {
             if (cur.reasons.size >= 5) continue
             for (rule in RULES) {
                 if (cur.rules != R_NONE && (cur.rules and rule.rulesIn) == 0) continue
-                if (cur.term.length <= rule.kanaIn.length) continue
-                if (!cur.term.endsWith(rule.kanaIn)) continue
-                val nextTerm = cur.term.dropLast(rule.kanaIn.length) + rule.kanaOut
+                val allowExact = rule.kanaOut == "です" || rule.kanaOut == "だ"
+                if (allowExact) {
+                    if (cur.term != rule.kanaIn) continue
+                } else {
+                    if (cur.term.length <= rule.kanaIn.length) continue
+                    if (!cur.term.endsWith(rule.kanaIn)) continue
+                }
+                val nextTerm = if (allowExact) rule.kanaOut else cur.term.dropLast(rule.kanaIn.length) + rule.kanaOut
                 val key = "$nextTerm|${rule.rulesOut}"
                 if (seen.add(key)) {
                     results.add(Candidate(nextTerm, rule.rulesOut, listOf(rule.reason) + cur.reasons))

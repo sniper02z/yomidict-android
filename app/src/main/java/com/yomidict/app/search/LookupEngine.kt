@@ -262,8 +262,8 @@ class LookupEngine(private val db: DictDbHelper) {
     }
 
     /**
-     * Scans grammar patterns across the sentence and inside conjugated verb suffixes.
-     * Especially effective when a grammar dictionary like Naminori / DOJG is installed!
+     * Scans multi-char grammar patterns at actual token boundaries and inside conjugated verb suffixes.
+     * Never slices arbitrary 1-character substrings out of words (e.g., never extracts で from です).
      */
     private fun findGrammarMatches(
         text: String,
@@ -275,12 +275,12 @@ class LookupEngine(private val db: DictDbHelper) {
     ): List<MatchedTerm> {
         val candidates = LinkedHashSet<String>()
 
-        // 1. Collect conjugated suffixes inside deinflected tokens (e.g. 降っている -> ている, 食べなければならない -> なければならない)
+        // 1. Conjugated suffixes (length >= 2) inside deinflected verbs/adjectives
         fun addSuffixes(surface: String, baseLen: Int) {
             val start = maxOf(1, baseLen - 1)
             for (i in start until surface.length) {
                 val suf = surface.substring(i)
-                if (suf.length in 1..10 && suf.all { JapaneseUtils.isKana(it) }) {
+                if (suf.length in 2..10 && suf.all { JapaneseUtils.isKana(it) }) {
                     candidates.add(suf)
                     candidates.add(JapaneseUtils.katakanaToHiragana(suf))
                 }
@@ -295,47 +295,50 @@ class LookupEngine(private val db: DictDbHelper) {
             if (first != null && first.reasons.isNotEmpty()) {
                 addSuffixes(tok.surface, first.row.expression.length)
             }
-            if (tok.isParticle || tok.surface in COMMON_PARTICLES) {
-                candidates.add(tok.surface)
-            }
         }
 
-        // 2. If user installed dedicated grammar dict(s) like Naminori, scan ALL substrings (len 2..10)
-        //    plus 1-char particles across the whole sentence!
-        val scanLen = minOf(text.length, 100)
+        // 2. Scan multi-token / token-boundary spans (length 2..10) starting ONLY at real token boundaries
+        //    so substrings inside words like です/日本/もの never trigger phantom matches!
+        val boundaryStarts = if (tokens.isNotEmpty()) {
+            tokens.map { it.startIndex }.distinct()
+        } else {
+            listOf(0)
+        }
+        val scanLen = minOf(text.length, 160)
         if (grammarDictIds.isNotEmpty()) {
-            for (i in 0 until scanLen) {
-                if (text[i] in SKIP_CHARS) continue
-                val maxL = minOf(10, scanLen - i)
-                for (l in maxL downTo 1) {
-                    val sub = text.substring(i, i + l)
+            for (startIdx in boundaryStarts) {
+                val maxL = minOf(10, scanLen - startIdx)
+                for (l in maxL downTo 2) {
+                    val sub = text.substring(startIdx, startIdx + l)
                     if (sub.any { it in SKIP_CHARS }) continue
-                    if (l == 1 && sub !in COMMON_PARTICLES) continue
                     candidates.add(sub)
                     val h = JapaneseUtils.katakanaToHiragana(sub)
                     if (h != sub) candidates.add(h)
                 }
             }
         } else {
-            // Even without a dedicated grammar dictionary, detect common multi-char grammar patterns in text
-            for (p in COMMON_PARTICLES) {
-                if (p.length >= 2 && text.contains(p)) candidates.add(p)
-            }
-            val commonGrammar = listOf(
+            val commonGrammar = setOf(
                 "ている", "てしまう", "ておく", "てみる", "てくる", "ていく", "てください", "てはいけない",
                 "なければならない", "なければ", "なくてもいい", "かもしれない", "ことができる", "ことにする",
                 "ことになる", "ようにする", "ようになる", "わけにはいかない", "ずにはいられない", "つつある",
                 "ばかり", "ながら", "らしい", "ようだ", "そうだ", "はずだ", "わけだ", "つもり", "すぎる"
             )
-            for (g in commonGrammar) {
-                if (text.contains(g)) candidates.add(g)
+            for (startIdx in boundaryStarts) {
+                val rest = text.substring(startIdx, scanLen)
+                for (g in commonGrammar) {
+                    if (rest.startsWith(g)) candidates.add(g)
+                }
             }
+            // Also check suffixes already added against commonGrammar
+            candidates.retainAll { it in commonGrammar || it.length >= 2 }
         }
 
         if (candidates.isEmpty()) return emptyList()
         val targetDicts = if (grammarDictIds.isNotEmpty()) grammarDictIds else allEnabledIds
         val rows = db.findTermsExact(candidates, targetDicts, perDictLimit = 6)
 
+        // Exclude plain 1-char particles (already in dedicated Particles section) and already-shown exact word IDs
+        val shownWordIds = tokens.flatMap { it.matches.map { m -> m.row.id } }.toHashSet()
         val out = ArrayList<MatchedTerm>()
         val seen = HashSet<Long>()
         for (row in rows) {
@@ -343,10 +346,11 @@ class LookupEngine(private val db: DictDbHelper) {
             val cleanExpr = row.expression.trim('～', '〜', '~', '…', '・', ' ')
             val cleanRead = JapaneseUtils.katakanaToHiragana(row.reading.ifEmpty { cleanExpr }.trim('～', '〜', '~', '…', '・', ' '))
             val matched = when {
-                cleanExpr.isNotEmpty() && text.contains(cleanExpr) -> cleanExpr
-                cleanRead.isNotEmpty() && text.contains(cleanRead) -> cleanRead
-                else -> cleanExpr.ifEmpty { row.expression }
+                cleanExpr.length >= 2 && cleanExpr in candidates -> cleanExpr
+                cleanRead.length >= 2 && cleanRead in candidates -> cleanRead
+                else -> continue
             }
+            if (row.id in shownWordIds && row.dictId !in grammarDictIds) continue
             out.add(MatchedTerm(row, matched, emptyList()))
         }
 
