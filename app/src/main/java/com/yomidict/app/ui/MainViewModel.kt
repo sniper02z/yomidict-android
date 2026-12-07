@@ -49,6 +49,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _renderedHtml = MutableStateFlow<String?>(null)
     val renderedHtml: StateFlow<String?> = _renderedHtml.asStateFlow()
 
+    private val _selectedTokenIndex = MutableStateFlow<Int?>(null)
+    val selectedTokenIndex: StateFlow<Int?> = _selectedTokenIndex.asStateFlow()
+
     private val _isSearching = MutableStateFlow(false)
     val isSearching: StateFlow<Boolean> = _isSearching.asStateFlow()
 
@@ -120,9 +123,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (cur != null) {
                 viewModelScope.launch {
                     _renderedHtml.value = withContext(Dispatchers.Default) {
-                        HtmlRenderer.renderLookup(cur, dark)
+                        HtmlRenderer.renderLookup(cur, dark, selectedTokenIndex = _selectedTokenIndex.value)
                     }
                 }
+            }
+        }
+    }
+
+    fun selectToken(index: Int?) {
+        val cur = _currentResult.value ?: return
+        _selectedTokenIndex.value = index
+        viewModelScope.launch {
+            _renderedHtml.value = withContext(Dispatchers.Default) {
+                HtmlRenderer.renderLookup(cur, lastDarkMode, selectedTokenIndex = index)
             }
         }
     }
@@ -137,6 +150,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         _queryText.value = q
         _showSuggestions.value = false
+        _selectedTokenIndex.value = null
         _tab.value = AppTab.SEARCH
 
         lookupJob?.cancel()
@@ -148,7 +162,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     engine.lookup(q)
                 }
                 val html = withContext(Dispatchers.Default) {
-                    HtmlRenderer.renderLookup(res, lastDarkMode)
+                    HtmlRenderer.renderLookup(res, lastDarkMode, selectedTokenIndex = null)
                 }
                 _currentResult.value = res
                 _renderedHtml.value = html
@@ -304,20 +318,38 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { db.setDictionaryEnabled(dict.id, !dict.enabled) }
             refreshDictionaries()
+            refreshCurrentLookup()
         }
     }
 
     fun moveDictionary(index: Int, delta: Int) {
-        val list = _dictionaries.value
+        val list = _dictionaries.value.toMutableList()
         val target = index + delta
         if (index !in list.indices || target !in list.indices) return
-        val a = list[index]
-        val b = list[target]
+        val item = list.removeAt(index)
+        list.add(target, item)
+        val orderedIds = list.map { it.id }
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                db.swapDictionaryPriority(a.id, a.priority, b.id, b.priority)
+                db.reorderDictionaries(orderedIds)
             }
             refreshDictionaries()
+            refreshCurrentLookup()
+        }
+    }
+
+    private fun refreshCurrentLookup() {
+        val cur = _currentResult.value?.query
+        if (!cur.isNullOrBlank()) {
+            viewModelScope.launch {
+                val res = withContext(Dispatchers.IO) { engine.lookup(cur) }
+                val tokIdx = _selectedTokenIndex.value?.takeIf { it in res.sentenceTokens.indices }
+                val html = withContext(Dispatchers.Default) {
+                    HtmlRenderer.renderLookup(res, lastDarkMode, selectedTokenIndex = tokIdx)
+                }
+                _currentResult.value = res
+                _renderedHtml.value = html
+            }
         }
     }
 

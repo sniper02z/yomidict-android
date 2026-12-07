@@ -1,6 +1,7 @@
 package com.yomidict.app.search
 
 import com.yomidict.app.db.DictDbHelper
+import com.yomidict.app.db.DictInfo
 import com.yomidict.app.db.KanjiRow
 import com.yomidict.app.db.SuggestionItem
 import com.yomidict.app.db.TermMetaRow
@@ -12,17 +13,49 @@ data class MatchedTerm(
     val reasons: List<String>
 )
 
+data class SentenceToken(
+    val surface: String,
+    val startIndex: Int,
+    val matches: List<MatchedTerm>,
+    val isParticle: Boolean
+)
+
 data class LookupResult(
     val query: String,
     val matchedTerms: List<MatchedTerm>,
     val kanjiRows: List<KanjiRow>,
     val metaByExpr: Map<String, List<TermMetaRow>>,
-    val reverseMatches: List<SuggestionItem> = emptyList()
+    val reverseMatches: List<SuggestionItem> = emptyList(),
+    val dictPriorities: Map<Long, Int> = emptyMap(),
+    val customCss: String = "",
+    val sentenceTokens: List<SentenceToken> = emptyList(),
+    val grammarMatches: List<MatchedTerm> = emptyList(),
+    val showSentenceOverview: Boolean = false
 )
 
 class LookupEngine(private val db: DictDbHelper) {
 
-    fun lookup(rawQuery: String): LookupResult {
+    companion object {
+        private val SKIP_CHARS = " \t\n\r　、。，．！？「」『』（）()［］[]【】〈〉《》・…―ー-—:;,.!?\"'".toSet()
+        private val COMMON_PARTICLES = setOf(
+            "は", "が", "を", "に", "へ", "で", "と", "も", "の", "や", "か", "よ", "ね", "わ", "さ", "ぞ", "ぜ", "な",
+            "から", "まで", "より", "だけ", "しか", "ほど", "くらい", "ぐらい", "など", "ので", "のに", "けど", "けれど",
+            "けれども", "ても", "でも", "ながら", "ばかり", "つつ", "って", "とは", "には", "では", "へと", "かも"
+        )
+        private val GRAMMAR_DICT_HINT = Regex("naminori|grammar|dojg|bunpro|文法|文型|граммат", RegexOption.IGNORE_CASE)
+    }
+
+    private fun isGrammarLikeDict(d: DictInfo): Boolean =
+        GRAMMAR_DICT_HINT.containsMatchIn(d.title) ||
+            GRAMMAR_DICT_HINT.containsMatchIn(d.description) ||
+            (d.termCount in 1..15000 && d.kanjiCount == 0 && !d.hasMeta)
+
+    /**
+     * Looks up either a single word/prefix OR, when [allowSentenceAnalysis] is true and the input
+     * is a multi-word Japanese sentence, segments the entire sentence into words, particles,
+     * and grammar patterns (including dictionaries like Naminori).
+     */
+    fun lookup(rawQuery: String, allowSentenceAnalysis: Boolean = true): LookupResult {
         val query = rawQuery.trim()
         if (query.isEmpty()) return LookupResult("", emptyList(), emptyList(), emptyMap())
 
@@ -31,11 +64,20 @@ class LookupEngine(private val db: DictDbHelper) {
         if (enabledIds.isEmpty()) return LookupResult(query, emptyList(), emptyList(), emptyMap())
 
         val dictPrio = dicts.associate { it.id to it.priority }
+        val customCss = dicts.mapNotNull { it.stylesCss.takeIf { css -> css.isNotBlank() } }.joinToString("\n")
 
         // Reverse search if Cyrillic
         if (JapaneseUtils.isCyrillic(query)) {
             val rev = db.findReverseFts(query, enabledIds, 50)
-            return LookupResult(query, emptyList(), emptyList(), emptyMap(), reverseMatches = rev)
+            return LookupResult(
+                query = query,
+                matchedTerms = emptyList(),
+                kanjiRows = emptyList(),
+                metaByExpr = emptyMap(),
+                reverseMatches = rev,
+                dictPriorities = dictPrio,
+                customCss = customCss
+            )
         }
 
         // Convert Romaji if pure ASCII letters
@@ -45,12 +87,68 @@ class LookupEngine(private val db: DictDbHelper) {
             query
         }
 
-        val maxScan = minOf(effectiveQuery.length, 18)
+        val sorted = lookupAtPrefix(effectiveQuery, enabledIds, dictPrio, maxScan = 18)
+
+        // Check if this is a multi-token Japanese sentence (longer than the best single match)
+        val bestMatchLen = sorted.firstOrNull()?.matchedSource?.length ?: 0
+        val cleanJpLen = effectiveQuery.count { it !in SKIP_CHARS }
+        val shouldSegment = allowSentenceAnalysis &&
+            JapaneseUtils.isJapanese(effectiveQuery) &&
+            cleanJpLen >= 3 &&
+            (bestMatchLen < cleanJpLen || effectiveQuery.any { it in "、。！？「」『』 \u3000" })
+
+        val tokens = if (shouldSegment) {
+            segmentSentence(effectiveQuery, enabledIds, dictPrio)
+        } else {
+            emptyList()
+        }
+
+        // Scan grammar patterns across the entire query/sentence (especially for Naminori / DOJG / grammar dicts)
+        val grammarDictIds = dicts.filter { isGrammarLikeDict(it) }.map { it.id }
+        val grammarHits = findGrammarMatches(effectiveQuery, sorted, tokens, grammarDictIds, enabledIds, dictPrio)
+
+        val kanjiList = JapaneseUtils.extractKanji(effectiveQuery.take(20))
+        val kanjiRows = db.findKanji(kanjiList, enabledIds)
+        val exprs = (sorted.map { it.row.expression } + tokens.flatMap { t -> t.matches.take(2).map { it.row.expression } })
+            .distinct().take(40)
+        val meta = db.findTermMeta(exprs, enabledIds)
+
+        val reverse = if (sorted.isEmpty() && tokens.isEmpty() && JapaneseUtils.isAsciiLetters(query)) {
+            db.findReverseFts(query, enabledIds, 40)
+        } else {
+            emptyList()
+        }
+
+        val isMultiTokenSentence = tokens.size >= 2
+        return LookupResult(
+            query = query,
+            matchedTerms = sorted,
+            kanjiRows = kanjiRows,
+            metaByExpr = meta,
+            reverseMatches = reverse,
+            dictPriorities = dictPrio,
+            customCss = customCss,
+            sentenceTokens = tokens,
+            grammarMatches = grammarHits,
+            showSentenceOverview = isMultiTokenSentence
+        )
+    }
+
+    private fun lookupAtPrefix(
+        text: String,
+        enabledIds: List<Long>,
+        dictPrio: Map<Long, Int>,
+        maxScan: Int = 14,
+        perDictLimit: Int = 15,
+        maxResults: Int = 45
+    ): List<MatchedTerm> {
+        val scanLen = minOf(text.length, maxScan)
         val candMap = LinkedHashMap<String, MutableList<Pair<String, Deinflector.Candidate>>>()
         val allTermsToQuery = LinkedHashSet<String>()
 
-        for (len in maxScan downTo 1) {
-            val sub = effectiveQuery.substring(0, len)
+        for (len in scanLen downTo 1) {
+            val sub = text.substring(0, len)
+            if (sub.any { it in SKIP_CHARS }) continue
             val subHira = JapaneseUtils.katakanaToHiragana(sub)
             val deinflected = Deinflector.deinflect(sub)
             for (c in deinflected) {
@@ -70,15 +168,19 @@ class LookupEngine(private val db: DictDbHelper) {
             }
         }
 
-        val rawRows = db.findTermsExact(allTermsToQuery, enabledIds)
+        if (allTermsToQuery.isEmpty()) return emptyList()
+        val rawRows = db.findTermsExact(allTermsToQuery, enabledIds, perDictLimit = perDictLimit)
         val matched = ArrayList<MatchedTerm>()
         val seenRowIds = HashSet<Long>()
 
         for (row in rawRows) {
             if (!seenRowIds.add(row.id)) continue
             val rowRuleMask = Deinflector.parseRuleMask(row.rules)
-            val readHira = JapaneseUtils.katakanaToHiragana(row.reading.ifEmpty { row.expression })
-            val hits = (candMap[row.expression].orEmpty() + candMap[readHira].orEmpty())
+            val cleanExpr = row.expression.trim('～', '〜', '~', '…', '・', ' ')
+            val cleanRead = JapaneseUtils.katakanaToHiragana(
+                row.reading.ifEmpty { cleanExpr }.trim('～', '〜', '~', '…', '・', ' ')
+            )
+            val hits = (candMap[row.expression].orEmpty() + candMap[cleanExpr].orEmpty() + candMap[cleanRead].orEmpty())
                 .filter { (_, cand) ->
                     cand.rules == Deinflector.R_NONE || (rowRuleMask and cand.rules) != 0
                 }
@@ -87,27 +189,147 @@ class LookupEngine(private val db: DictDbHelper) {
             matched.add(MatchedTerm(row, best.first, best.second.reasons))
         }
 
-        // Sort: longest matched prefix first, then dictionary priority, then score
-        val sorted = matched.sortedWith(
+        return matched.sortedWith(
             compareByDescending<MatchedTerm> { it.matchedSource.length }
                 .thenBy { dictPrio[it.row.dictId] ?: 999 }
                 .thenByDescending { it.row.score }
                 .thenBy { it.reasons.size }
-        ).take(45)
+        ).take(maxResults)
+    }
 
-        val kanjiList = JapaneseUtils.extractKanji(effectiveQuery.take(12))
-        val kanjiRows = db.findKanji(kanjiList, enabledIds)
-        val exprs = sorted.map { it.row.expression }.distinct().take(30)
-        val meta = db.findTermMeta(exprs, enabledIds)
+    /**
+     * Greedy longest-match Japanese sentence segmenter.
+     * Covers every content word, conjugated verb/adjective, AND particle in order.
+     */
+    private fun segmentSentence(
+        sentence: String,
+        enabledIds: List<Long>,
+        dictPrio: Map<Long, Int>
+    ): List<SentenceToken> {
+        val tokens = ArrayList<SentenceToken>()
+        val n = minOf(sentence.length, 160)
+        var pos = 0
+        while (pos < n) {
+            if (sentence[pos] in SKIP_CHARS) {
+                pos++
+                continue
+            }
+            val rest = sentence.substring(pos, n)
+            val hits = lookupAtPrefix(rest, enabledIds, dictPrio, maxScan = 12, perDictLimit = 6, maxResults = 18)
+            if (hits.isNotEmpty()) {
+                val bestLen = hits.first().matchedSource.length
+                val topMatches = hits.filter { it.matchedSource.length == bestLen }.take(8)
+                val surf = rest.substring(0, bestLen)
+                val isPrt = surf in COMMON_PARTICLES
+                tokens.add(SentenceToken(surf, pos, topMatches, isPrt))
+                pos += bestLen
+            } else {
+                // Keep unrecognized char (or contiguous ASCII/number chunk)
+                var end = pos + 1
+                if (sentence[pos].code < 128) {
+                    while (end < n && sentence[end].code < 128 && sentence[end] !in SKIP_CHARS) end++
+                }
+                tokens.add(SentenceToken(sentence.substring(pos, end), pos, emptyList(), false))
+                pos = end
+            }
+        }
+        return tokens
+    }
 
-        // If pure Latin didn't match as romaji, try reverse FTS as English
-        val reverse = if (sorted.isEmpty() && JapaneseUtils.isAsciiLetters(query)) {
-            db.findReverseFts(query, enabledIds, 40)
-        } else {
-            emptyList()
+    /**
+     * Scans grammar patterns across the sentence and inside conjugated verb suffixes.
+     * Especially effective when a grammar dictionary like Naminori / DOJG is installed!
+     */
+    private fun findGrammarMatches(
+        text: String,
+        prefixMatches: List<MatchedTerm>,
+        tokens: List<SentenceToken>,
+        grammarDictIds: List<Long>,
+        allEnabledIds: List<Long>,
+        dictPrio: Map<Long, Int>
+    ): List<MatchedTerm> {
+        val candidates = LinkedHashSet<String>()
+
+        // 1. Collect conjugated suffixes inside deinflected tokens (e.g. 降っている -> ている, 食べなければならない -> なければならない)
+        fun addSuffixes(surface: String, baseLen: Int) {
+            val start = maxOf(1, baseLen - 1)
+            for (i in start until surface.length) {
+                val suf = surface.substring(i)
+                if (suf.length in 1..10 && suf.all { JapaneseUtils.isKana(it) }) {
+                    candidates.add(suf)
+                    candidates.add(JapaneseUtils.katakanaToHiragana(suf))
+                }
+            }
         }
 
-        return LookupResult(query, sorted, kanjiRows, meta, reverse)
+        for (m in prefixMatches.take(6)) {
+            if (m.reasons.isNotEmpty()) addSuffixes(m.matchedSource, m.row.expression.length)
+        }
+        for (tok in tokens) {
+            val first = tok.matches.firstOrNull()
+            if (first != null && first.reasons.isNotEmpty()) {
+                addSuffixes(tok.surface, first.row.expression.length)
+            }
+            if (tok.isParticle || tok.surface in COMMON_PARTICLES) {
+                candidates.add(tok.surface)
+            }
+        }
+
+        // 2. If user installed dedicated grammar dict(s) like Naminori, scan ALL substrings (len 2..10)
+        //    plus 1-char particles across the whole sentence!
+        val scanLen = minOf(text.length, 100)
+        if (grammarDictIds.isNotEmpty()) {
+            for (i in 0 until scanLen) {
+                if (text[i] in SKIP_CHARS) continue
+                val maxL = minOf(10, scanLen - i)
+                for (l in maxL downTo 1) {
+                    val sub = text.substring(i, i + l)
+                    if (sub.any { it in SKIP_CHARS }) continue
+                    if (l == 1 && sub !in COMMON_PARTICLES) continue
+                    candidates.add(sub)
+                    val h = JapaneseUtils.katakanaToHiragana(sub)
+                    if (h != sub) candidates.add(h)
+                }
+            }
+        } else {
+            // Even without a dedicated grammar dictionary, detect common multi-char grammar patterns in text
+            for (p in COMMON_PARTICLES) {
+                if (p.length >= 2 && text.contains(p)) candidates.add(p)
+            }
+            val commonGrammar = listOf(
+                "ている", "てしまう", "ておく", "てみる", "てくる", "ていく", "てください", "てはいけない",
+                "なければならない", "なければ", "なくてもいい", "かもしれない", "ことができる", "ことにする",
+                "ことになる", "ようにする", "ようになる", "わけにはいかない", "ずにはいられない", "つつある",
+                "ばかり", "ながら", "らしい", "ようだ", "そうだ", "はずだ", "わけだ", "つもり", "すぎる"
+            )
+            for (g in commonGrammar) {
+                if (text.contains(g)) candidates.add(g)
+            }
+        }
+
+        if (candidates.isEmpty()) return emptyList()
+        val targetDicts = if (grammarDictIds.isNotEmpty()) grammarDictIds else allEnabledIds
+        val rows = db.findTermsExact(candidates, targetDicts, perDictLimit = 6)
+
+        val out = ArrayList<MatchedTerm>()
+        val seen = HashSet<Long>()
+        for (row in rows) {
+            if (!seen.add(row.id)) continue
+            val cleanExpr = row.expression.trim('～', '〜', '~', '…', '・', ' ')
+            val cleanRead = JapaneseUtils.katakanaToHiragana(row.reading.ifEmpty { cleanExpr }.trim('～', '〜', '~', '…', '・', ' '))
+            val matched = when {
+                cleanExpr.isNotEmpty() && text.contains(cleanExpr) -> cleanExpr
+                cleanRead.isNotEmpty() && text.contains(cleanRead) -> cleanRead
+                else -> cleanExpr.ifEmpty { row.expression }
+            }
+            out.add(MatchedTerm(row, matched, emptyList()))
+        }
+
+        return out.sortedWith(
+            compareBy<MatchedTerm> { dictPrio[it.row.dictId] ?: 999 }
+                .thenByDescending { it.matchedSource.length }
+                .thenByDescending { it.row.score }
+        ).take(25)
     }
 
     fun suggest(rawQuery: String): List<SuggestionItem> {

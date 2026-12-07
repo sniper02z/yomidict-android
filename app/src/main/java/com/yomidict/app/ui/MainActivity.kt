@@ -48,6 +48,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -120,6 +121,7 @@ fun YomiDictApp(
     val showSuggestions by vm.showSuggestions.collectAsState()
     val currentResult by vm.currentResult.collectAsState()
     val renderedHtml by vm.renderedHtml.collectAsState()
+    val selectedTokenIndex by vm.selectedTokenIndex.collectAsState()
     val isSearching by vm.isSearching.collectAsState()
     val kanjiSheetHtml by vm.kanjiSheetHtml.collectAsState()
     val isBookmarked by vm.isBookmarked.collectAsState()
@@ -257,22 +259,47 @@ fun YomiDictApp(
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         }
 
-                        // Sentence scanner strip when user pastes a longer Japanese phrase
-                        val qTrim = queryText.trim()
-                        if (qTrim.length > 4 && !showSuggestions) {
+                        // Token ribbon when a multi-word sentence is analyzed (words + particles)
+                        val tokens = currentResult?.sentenceTokens.orEmpty()
+                        if (tokens.size >= 2 && !showSuggestions) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .horizontalScroll(rememberScrollState())
                                     .padding(horizontal = 10.dp, vertical = 2.dp),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                qTrim.forEachIndexed { idx, ch ->
-                                    if (!ch.isWhitespace()) {
-                                        AssistChip(
-                                            onClick = { vm.search(qTrim.substring(idx)) },
-                                            label = { Text(ch.toString()) }
-                                        )
+                                FilterChip(
+                                    selected = selectedTokenIndex == null,
+                                    onClick = { vm.selectToken(null) },
+                                    label = { Text("Всё предложение") }
+                                )
+                                tokens.forEachIndexed { idx, tok ->
+                                    FilterChip(
+                                        selected = selectedTokenIndex == idx,
+                                        onClick = { vm.selectToken(idx) },
+                                        label = { Text(tok.surface) }
+                                    )
+                                }
+                            }
+                        } else {
+                            // Character offset fallback for single long strings
+                            val qTrim = queryText.trim()
+                            if (qTrim.length > 4 && !showSuggestions) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(horizontal = 10.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    qTrim.forEachIndexed { idx, ch ->
+                                        if (!ch.isWhitespace()) {
+                                            AssistChip(
+                                                onClick = { vm.search(qTrim.substring(idx)) },
+                                                label = { Text(ch.toString()) }
+                                            )
+                                        }
                                     }
                                 }
                             }

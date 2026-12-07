@@ -6,22 +6,26 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.OpenInFull
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -41,11 +45,13 @@ import androidx.compose.ui.unit.dp
 import com.yomidict.app.db.DictDbHelper
 import com.yomidict.app.render.HtmlRenderer
 import com.yomidict.app.search.LookupEngine
+import com.yomidict.app.search.LookupResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
  * Floating popup dictionary triggered via Android text-selection menu (ACTION_PROCESS_TEXT).
+ * Supports single words AND full-sentence breakdown (words, particles, and grammar like Naminori).
  */
 class PopupActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -63,13 +69,29 @@ class PopupActivity : ComponentActivity() {
             val dark = isSystemInDarkTheme()
             MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
                 var currentQuery by remember { mutableStateOf(initial) }
+                var lookupRes by remember { mutableStateOf<LookupResult?>(null) }
+                var selectedToken by remember { mutableStateOf<Int?>(null) }
                 var html by remember { mutableStateOf("") }
+                var loading by remember { mutableStateOf(true) }
 
-                LaunchedEffect(currentQuery, dark) {
-                    html = withContext(Dispatchers.IO) {
+                LaunchedEffect(currentQuery) {
+                    loading = true
+                    selectedToken = null
+                    val res = withContext(Dispatchers.IO) {
                         db.addHistory(currentQuery)
-                        val res = engine.lookup(currentQuery)
-                        HtmlRenderer.renderLookup(res, darkMode = dark)
+                        engine.lookup(currentQuery)
+                    }
+                    lookupRes = res
+                    html = withContext(Dispatchers.Default) {
+                        HtmlRenderer.renderLookup(res, darkMode = dark, selectedTokenIndex = null)
+                    }
+                    loading = false
+                }
+
+                LaunchedEffect(selectedToken, dark) {
+                    val res = lookupRes ?: return@LaunchedEffect
+                    html = withContext(Dispatchers.Default) {
+                        HtmlRenderer.renderLookup(res, darkMode = dark, selectedTokenIndex = selectedToken)
                     }
                 }
 
@@ -86,7 +108,7 @@ class PopupActivity : ComponentActivity() {
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .fillMaxHeight(0.72f)
+                            .fillMaxHeight(0.76f)
                             .clickable(
                                 indication = null,
                                 interactionSource = remember { MutableInteractionSource() }
@@ -124,6 +146,35 @@ class PopupActivity : ComponentActivity() {
                                     Icon(Icons.Default.Close, contentDescription = "Закрыть")
                                 }
                             }
+
+                            if (loading) {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+
+                            val tokens = lookupRes?.sentenceTokens.orEmpty()
+                            if (tokens.size >= 2) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(horizontal = 10.dp, vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    FilterChip(
+                                        selected = selectedToken == null,
+                                        onClick = { selectedToken = null },
+                                        label = { Text("Всё предложение") }
+                                    )
+                                    tokens.forEachIndexed { idx, tok ->
+                                        FilterChip(
+                                            selected = selectedToken == idx,
+                                            onClick = { selectedToken = idx },
+                                            label = { Text(tok.surface) }
+                                        )
+                                    }
+                                }
+                            }
+
                             DictWebView(
                                 html = html,
                                 modifier = Modifier.fillMaxSize(),

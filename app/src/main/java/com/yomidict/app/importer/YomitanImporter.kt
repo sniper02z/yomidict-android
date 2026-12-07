@@ -51,9 +51,10 @@ class YomitanImporter(private val context: Context, private val dbHelper: DictDb
             ZipInputStream(raw.buffered(65536)).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
-                    val lower = entry.name.lowercase()
+                    val base = entry.name.substringAfterLast('/')
+                    val lower = base.lowercase()
                     when {
-                        entry.name == "index.json" -> {
+                        base == "index.json" -> {
                             val json = zis.readBytes().toString(StandardCharsets.UTF_8)
                             val obj = JsonParser.parseString(json).asJsonObject
                             title = obj.get("title")?.asString ?: title
@@ -61,7 +62,7 @@ class YomitanImporter(private val context: Context, private val dbHelper: DictDb
                             description = obj.get("description")?.asString ?: ""
                             foundIndex = true
                         }
-                        entry.name == "styles.css" -> {
+                        base == "styles.css" -> {
                             stylesCss = zis.readBytes().toString(StandardCharsets.UTF_8)
                         }
                         lower.endsWith(".txt") && (lower.contains("warodai") || warodaiEntryName == null) -> {
@@ -114,7 +115,7 @@ class YomitanImporter(private val context: Context, private val dbHelper: DictDb
                 ZipInputStream(raw.buffered(65536)).use { zis ->
                     var entry = zis.nextEntry
                     while (entry != null) {
-                        val name = entry.name
+                        val name = entry.name.substringAfterLast('/')
                         when {
                             name.startsWith("term_bank_") && name.endsWith(".json") -> {
                                 termCount += importTermBank(db, dictId, zis) { added ->
@@ -186,7 +187,8 @@ class YomitanImporter(private val context: Context, private val dbHelper: DictDb
                 reader.endArray()
 
                 val effectiveReading = reading.ifEmpty { expression }
-                val readingHira = JapaneseUtils.katakanaToHiragana(effectiveReading)
+                val cleanReading = effectiveReading.trim('～', '〜', '~', '…', '・', ' ')
+                val readingHira = JapaneseUtils.katakanaToHiragana(cleanReading.ifEmpty { effectiveReading })
                 val plain = extractPlainText(glossElem, 220)
 
                 insertTerm.clearBindings()

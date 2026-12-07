@@ -61,7 +61,7 @@ class DictDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
 
     companion object {
         private const val DB_NAME = "yomidict.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
 
         @Volatile
         private var instance: DictDbHelper? = null
@@ -112,6 +112,8 @@ class DictDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         db.execSQL("CREATE INDEX idx_terms_expr ON terms(expression)")
         db.execSQL("CREATE INDEX idx_terms_read ON terms(reading_hira)")
         db.execSQL("CREATE INDEX idx_terms_dict ON terms(dict_id)")
+        db.execSQL("CREATE INDEX idx_terms_dict_expr ON terms(dict_id, expression)")
+        db.execSQL("CREATE INDEX idx_terms_dict_read ON terms(dict_id, reading_hira)")
 
         db.execSQL("""
             CREATE VIRTUAL TABLE terms_fts USING fts4(
@@ -178,7 +180,10 @@ class DictDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Initial schema v1
+        if (oldVersion < 2) {
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_terms_dict_expr ON terms(dict_id, expression)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_terms_dict_read ON terms(dict_id, reading_hira)")
+        }
     }
 
     fun getDictionaries(): List<DictInfo> {
@@ -217,6 +222,19 @@ class DictDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
     fun setDictionaryEnabled(dictId: Long, enabled: Boolean) {
         val cv = ContentValues().apply { put("enabled", if (enabled) 1 else 0) }
         writableDatabase.update("dictionaries", cv, "id = ?", arrayOf(dictId.toString()))
+    }
+
+    fun reorderDictionaries(orderedIds: List<Long>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            orderedIds.forEachIndexed { idx, id ->
+                db.execSQL("UPDATE dictionaries SET priority = ? WHERE id = ?", arrayOf<Any>(idx, id))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun swapDictionaryPriority(idA: Long, prioA: Int, idB: Long, prioB: Int) {
@@ -313,52 +331,61 @@ class DictDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         return out
     }
 
-    fun findTermsExact(candidates: Collection<String>, enabledDictIds: List<Long>): List<TermRow> {
+    fun findTermsExact(
+        candidates: Collection<String>,
+        enabledDictIds: List<Long>,
+        perDictLimit: Int = 15
+    ): List<TermRow> {
         if (candidates.isEmpty() || enabledDictIds.isEmpty()) return emptyList()
-        val uniq = candidates.distinct().take(80)
-        val enabledSet = enabledDictIds.toHashSet()
+        val uniq = candidates.distinct().take(60)
         val dictMap = getDictionaries().associateBy { it.id }
 
-        // Per-candidate B-tree point lookups with per-candidate LIMIT so SQLite ALWAYS uses
-        // idx_terms_expr / idx_terms_read (~0.05 ms each) and 1-char prefixes never crowd out longer words.
+        // Query dictionaries strictly in user priority order (enabledDictIds is already sorted by priority ASC)
+        // using composite indexes (dict_id, expression) and (dict_id, reading_hira).
+        // This guarantees top-priority dictionaries ALWAYS appear first and are never crowded out by JMnedict.
         val out = ArrayList<TermRow>(64)
         val seenIds = HashSet<Long>()
 
-        fun queryOne(col: String, value: String, perCandLimit: Int) {
+        fun queryDictCol(dictId: Long, dictTitle: String, col: String, value: String, lim: Int) {
             val sql = """
-                SELECT id, dict_id, expression, reading, def_tags, rules, score, gloss_json, seq, term_tags
+                SELECT id, expression, reading, def_tags, rules, score, gloss_json, seq, term_tags
                 FROM terms
-                WHERE $col = ?
-                LIMIT $perCandLimit
+                WHERE dict_id = ? AND $col = ?
+                LIMIT $lim
             """.trimIndent()
-            readableDatabase.rawQuery(sql, arrayOf(value)).use { c ->
+            readableDatabase.rawQuery(sql, arrayOf(dictId.toString(), value)).use { c ->
                 while (c.moveToNext()) {
                     val rowId = c.getLong(0)
-                    val dId = c.getLong(1)
-                    if (dId !in enabledSet || !seenIds.add(rowId)) continue
+                    if (!seenIds.add(rowId)) continue
                     out.add(
                         TermRow(
                             id = rowId,
-                            dictId = dId,
-                            dictTitle = dictMap[dId]?.title ?: "",
-                            expression = c.getString(2),
-                            reading = c.getString(3),
-                            defTags = c.getString(4),
-                            rules = c.getString(5),
-                            score = c.getInt(6),
-                            glossJson = c.getString(7),
-                            seq = c.getInt(8),
-                            termTags = c.getString(9)
+                            dictId = dictId,
+                            dictTitle = dictTitle,
+                            expression = c.getString(1),
+                            reading = c.getString(2),
+                            defTags = c.getString(3),
+                            rules = c.getString(4),
+                            score = c.getInt(5),
+                            glossJson = c.getString(6),
+                            seq = c.getInt(7),
+                            termTags = c.getString(8)
                         )
                     )
                 }
             }
         }
 
-        for (cand in uniq) {
-            queryOne("expression", cand, 35)
-            queryOne("reading_hira", cand, 35)
-            if (out.size >= 240) break
+        for (dictId in enabledDictIds) {
+            val dictTitle = dictMap[dictId]?.title ?: ""
+            var addedForDict = 0
+            for (cand in uniq) {
+                val before = out.size
+                queryDictCol(dictId, dictTitle, "expression", cand, perDictLimit)
+                queryDictCol(dictId, dictTitle, "reading_hira", cand, perDictLimit)
+                addedForDict += (out.size - before)
+                if (addedForDict >= 40) break
+            }
         }
 
         out.sortWith(
@@ -371,7 +398,6 @@ class DictDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
 
     fun findPrefixSuggestions(prefix: String, prefixHira: String, enabledDictIds: List<Long>, limit: Int = 25): List<SuggestionItem> {
         if (prefix.isEmpty() || enabledDictIds.isEmpty()) return emptyList()
-        val enabledSet = enabledDictIds.toHashSet()
         val dictPrio = getDictionaries().associate { it.id to it.priority }
         val hiExpr = prefix.dropLast(1) + (prefix.last() + 1)
         val hiRead = prefixHira.dropLast(1) + (prefixHira.last() + 1)
@@ -379,40 +405,38 @@ class DictDbHelper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, 
         val collected = ArrayList<Pair<Int, SuggestionItem>>(64)
         val seen = HashSet<String>()
 
-        fun scanIndex(col: String, lo: String, hi: String, maxRows: Int) {
-            // ORDER BY $col ASC lets SQLite stream straight from the B-tree index with zero temp sorting!
+        fun scanDictIndex(dictId: Long, col: String, lo: String, hi: String, maxRows: Int) {
+            val prio = dictPrio[dictId] ?: 999
             val sql = """
-                SELECT dict_id, expression, reading, plain_text
+                SELECT expression, reading, plain_text
                 FROM terms
-                WHERE $col >= ? AND $col < ?
+                WHERE dict_id = ? AND $col >= ? AND $col < ?
                 ORDER BY $col ASC
                 LIMIT ?
             """.trimIndent()
-            readableDatabase.rawQuery(sql, arrayOf(lo, hi, maxRows.toString())).use { c ->
+            readableDatabase.rawQuery(sql, arrayOf(dictId.toString(), lo, hi, maxRows.toString())).use { c ->
                 while (c.moveToNext()) {
-                    val dId = c.getLong(0)
-                    if (dId !in enabledSet) continue
-                    val expr = c.getString(1)
-                    val read = c.getString(2)
+                    val expr = c.getString(0)
+                    val read = c.getString(1)
                     val key = "$expr|$read"
                     if (seen.add(key)) {
-                        collected.add((dictPrio[dId] ?: 999) to SuggestionItem(expr, read, c.getString(3).take(80)))
+                        collected.add(prio to SuggestionItem(expr, read, c.getString(2).take(80)))
                     }
                 }
             }
         }
 
-        // Exact matches first, then fast index-ordered prefixes
-        scanIndex("expression", prefix, hiExpr, 60)
-        if (collected.size < limit * 2) {
-            scanIndex("reading_hira", prefixHira, hiRead, 60)
+        for (dictId in enabledDictIds) {
+            scanDictIndex(dictId, "expression", prefix, hiExpr, 20)
+            scanDictIndex(dictId, "reading_hira", prefixHira, hiRead, 20)
+            if (collected.size >= limit * 3) break
         }
 
         return collected
             .sortedWith(
                 compareBy<Pair<Int, SuggestionItem>> { it.second.expression != prefix && it.second.reading != prefixHira }
-                    .thenBy { it.second.expression.length }
                     .thenBy { it.first }
+                    .thenBy { it.second.expression.length }
             )
             .map { it.second }
             .take(limit)
